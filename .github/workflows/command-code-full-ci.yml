@@ -1,0 +1,354 @@
+name: Command Code full CI
+on:
+  push:
+    branches: ["ci/command-code-12156-3fec11b"]
+permissions:
+  contents: read
+env:
+  TESTED_SHA: "3fec11b3dc935c5d168168d8e7fd38d04f63d6aa"
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_tests: ${{ steps.filter.outputs.run_tests }}
+      test_mode: ${{ steps.filter.outputs.test_mode }}
+      test_targets: ${{ steps.filter.outputs.test_targets }}
+
+    steps:
+      - name: Checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TESTED_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Select impacted tests
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'run-full-tests') || contains(github.event.pull_request.title, '[full-test]') }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "Non-PR event ($EVENT_NAME): running full test suite."
+            {
+              echo "run_tests=true"
+              echo "test_mode=full"
+              echo "test_targets=./tests"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # On pull_request, actions/checkout checks out the synthetic merge commit
+          # (HEAD^1 = base tip, HEAD^2 = PR head). Fail open if unavailable.
+          extra_args=()
+          if [ "$FORCE_FULL" = "true" ]; then
+            extra_args+=(--force-full)
+          elif ! git rev-parse --verify -q HEAD^1 >/dev/null \
+            || ! git rev-parse --verify -q HEAD^2 >/dev/null \
+            || ! git diff --no-renames -z --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed_files.z"; then
+            echo "Unable to determine PR diff; defaulting to full test suite."
+            extra_args+=(--force-full)
+          else
+            extra_args+=(--changed-files-nul "$RUNNER_TEMP/changed_files.z")
+          fi
+
+          select_out="$RUNNER_TEMP/select_output.txt"
+          : > "$select_out"
+          if python3 scripts/select_tests.py \
+            --ignore tests/test_sync_github_project.py \
+            --ignore tests/test_project_events.py \
+            --always-include tests/test_smoke.py \
+            --github-output "$select_out" \
+            --github-step-summary "$GITHUB_STEP_SUMMARY" \
+            "${extra_args[@]}" && grep -q '^run_tests=' "$select_out"; then
+            cat "$select_out" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::scripts/select_tests.py failed or produced empty output; falling back to full test suite."
+            {
+              echo "run_tests=true"
+              echo "test_mode=full"
+              echo "test_targets=./tests"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+  smoke-test:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run_tests != 'false') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TESTED_SHA }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.14"
+      - run: |
+          uv run ruff format --check .
+          uv run ruff check .
+          uv run scripts/smoke_startup_check.py
+
+  unit-tests:
+    needs:
+      - changes
+      - smoke-test
+    if: ${{ !cancelled() && needs.smoke-test.result == 'success' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - macos-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TESTED_SHA }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.14"
+
+      - name: Sandbox for Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          # Ubuntu's AppArmor policy blocks user-namespace capabilities by default.
+          # Allow them on this ephemeral runner so the real sandbox tests can run.
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --unshare-all --ro-bind / / /bin/true
+
+      - name: Sandbox for macOS
+        if: runner.os == 'macOS'
+        run: test -x /usr/bin/sandbox-exec
+
+      - name: Run pytest
+        shell: bash
+        env:
+          TEST_MODE: ${{ needs.changes.outputs.test_mode }}
+          TEST_TARGETS: ${{ needs.changes.outputs.test_targets }}
+        run: |
+          if [ "$TEST_MODE" = "selective" ] && [ -n "$TEST_TARGETS" ]; then
+            read -r -a targets <<< "$TEST_TARGETS"
+            bash ./scripts/run_pytests_ci.sh "${targets[@]}"
+          else
+            bash ./scripts/run_pytests_ci.sh ./tests \
+              --ignore=tests/test_sync_github_project.py \
+              --ignore=tests/test_project_events.py
+          fi
+
+  dashboard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TESTED_SHA }}
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 10.28.2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24.13.0'
+          cache: "pnpm"
+          cache-dependency-path: dashboard/pnpm-lock.yaml
+
+      - name: Check i18n keys
+        working-directory: dashboard
+        run: pnpm run i18n:check
+
+      - name: Install, Test and Build
+        working-directory: dashboard
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
+          pnpm run build
+
+      - name: Inject Commit SHA
+        id: get_sha
+        run: |
+          echo "COMMIT_SHA=$(git rev-parse HEAD)" >> $GITHUB_ENV
+          mkdir -p dashboard/dist/assets
+          echo $COMMIT_SHA > dashboard/dist/assets/version
+          cd dashboard
+          zip -r dist.zip dist
+
+      - name: Archive production artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-without-markdown
+          path: |
+            dashboard/dist
+            !dist/**/*.md
+
+
+  docs:
+    runs-on: ubuntu-latest # 运行环境
+    steps:
+      - name: checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TESTED_SHA }}
+          persist-credentials: false
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 10.28.2
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24.13.0"
+          cache: "pnpm"
+          cache-dependency-path: docs/pnpm-lock.yaml
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+        working-directory: './docs'
+      - name: Build docs
+        run: pnpm run docs:build
+        working-directory: './docs'
+  project-sync-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TESTED_SHA }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Run network-free regression tests
+        run: |
+          uv run --no-project python -I tests/test_sync_github_project.py -v
+          uv run --no-project python -I tests/test_project_events.py -v
+
+  windows-install:
+    name: Windows PowerShell compatibility
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TESTED_SHA }}
+          persist-credentials: false
+
+      - name: Test Windows PowerShell 5.1
+        shell: powershell
+        run: .\tests\install_script.Tests.ps1
+
+      - name: Test PowerShell 7
+        shell: pwsh
+        run: .\tests\install_script.Tests.ps1
+
+  shell:
+    name: Bash installer (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TESTED_SHA }}
+          persist-credentials: false
+
+      - name: Check Bash installer syntax
+        shell: bash
+        run: /bin/bash -n docs/public/install.sh
+
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    # Runner size impacts CodeQL analysis time. To learn more, please see:
+    #   - https://gh.io/recommended-hardware-resources-for-running-codeql
+    #   - https://gh.io/supported-runners-and-hardware-resources
+    #   - https://gh.io/using-larger-runners (GitHub.com only)
+    # Consider using larger runners or machines with greater resources for possible analysis time improvements.
+    runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu-latest' }}
+    timeout-minutes: ${{ (matrix.language == 'swift' && 120) || 360 }}
+    permissions:
+      # required for all workflows
+      security-events: write
+
+      # required to fetch internal or private CodeQL packs
+      packages: read
+
+      # only required for workflows in private repositories
+      actions: read
+      contents: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - language: python
+          build-mode: none
+        # CodeQL supports the following values keywords for 'language': 'c-cpp', 'csharp', 'go', 'java-kotlin', 'javascript-typescript', 'python', 'ruby', 'swift'
+        # Use `c-cpp` to analyze code written in C, C++ or both
+        # Use 'java-kotlin' to analyze code written in Java, Kotlin or both
+        # Use 'javascript-typescript' to analyze code written in JavaScript, TypeScript or both
+        # To learn more about changing the languages that are analyzed or customizing the build mode for your analysis,
+        # see https://docs.github.com/en/code-security/code-scanning/creating-an-advanced-setup-for-code-scanning/customizing-your-advanced-setup-for-code-scanning.
+        # If you are analyzing a compiled language, you can modify the 'build-mode' for that language to customize how
+        # your codebase is analyzed, see https://docs.github.com/en/code-security/code-scanning/creating-an-advanced-setup-for-code-scanning/codeql-code-scanning-for-compiled-languages
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v7
+      with:
+        ref: ${{ env.TESTED_SHA }}
+        persist-credentials: false
+
+    # Initializes the CodeQL tools for scanning.
+    - name: Initialize CodeQL
+      uses: github/codeql-action/init@v4.39.7
+      with:
+        languages: ${{ matrix.language }}
+        build-mode: ${{ matrix.build-mode }}
+        # If you wish to specify custom queries, you can do so here or in a config file.
+        # By default, queries listed here will override any specified in a config file.
+        # Prefix the list here with "+" to use these queries and those in the config file.
+
+        # For more details on CodeQL's query packs, refer to: https://docs.github.com/en/code-security/code-scanning/automatically-scanning-your-code-for-vulnerabilities-and-errors/configuring-code-scanning#using-queries-in-ql-packs
+        # queries: security-extended,security-and-quality
+
+    # If the analyze step fails for one of the languages you are analyzing with
+    # "We were unable to automatically build your code", modify the matrix above
+    # to set the build mode to "manual" for that language. Then modify this step
+    # to build your code.
+    # ℹ️ Command-line programs to run using the OS shell.
+    # 📚 See https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#jobsjob_idstepsrun
+    - if: matrix.build-mode == 'manual'
+      shell: bash
+      run: |
+        echo 'If you are using a "manual" build mode for one or more of the' \
+          'languages you are analyzing, replace this with the commands to build' \
+          'your code, for example:'
+        echo '  make bootstrap'
+        echo '  make release'
+        exit 1
+
+    - name: Perform CodeQL Analysis
+      uses: github/codeql-action/analyze@v4.39.7
+      with:
+        ref: refs/heads/feat/command-code-provider
+        sha: "${{ env.TESTED_SHA }}"
+        category: "/language:${{matrix.language}}"
